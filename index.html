@@ -336,10 +336,105 @@
     let isSyncComplete = false;
     let LIVE_SUMMARY = "";
     let needRefreshHistory = false;
+    let isRefreshingHistory = false;
+    let syncVersion = 0;
+    let isWaitingForSyncSubmit = false;
+    let syncWaitInterval = null;
     
     let uuidToNameMap = {};
     let manualAccounts = [];
     let brokenLinks = [];
+
+    const escapeHtml = (str) => {
+      if (str === null || str === undefined) return '';
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    };
+
+    const getLiffIdToken = () => {
+      try {
+        return liff.getIDToken() || "";
+      } catch (e) {
+        return "";
+      }
+    };
+
+    const handleTokenExpiredIfNeeded = (result) => {
+      if (result && result.code === "TOKEN_EXPIRED") {
+        showToast("登入憑證已過期，請重新整理或重開頁面", "error");
+        return true;
+      }
+      return false;
+    };
+
+    const parseLocalDateTime = (rawVal) => {
+      if (!rawVal) return new Date();
+      const parts = String(rawVal).split(/[-T:]/);
+      if (parts.length >= 5) {
+        const d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]), Number(parts[3]), Number(parts[4]));
+        if (!isNaN(d.getTime())) return d;
+      }
+      const fallback = new Date(rawVal);
+      return isNaN(fallback.getTime()) ? new Date() : fallback;
+    };
+
+    const computeLocalSummary = () => {
+      let netBalances = {};
+      Object.values(uuidToNameMap).forEach(name => {
+        if (name) netBalances[name] = 0;
+      });
+      MEMBER_LIST.forEach(id => {
+        const name = uuidToNameMap[id] || id;
+        if (name) netBalances[name] = 0;
+      });
+
+      ALL_EXPENSES.forEach(exp => {
+        let pName = uuidToNameMap[exp.payer] || "未知";
+        let tAmt = Number(exp.twdAmount) || 0;
+        let sDet = {};
+        try { sDet = JSON.parse(exp.splitDetail || "{}"); } catch (e) {}
+        if (netBalances[pName] !== undefined) netBalances[pName] += tAmt;
+        for (let uuid in sDet) {
+          let tName = uuidToNameMap[uuid] || uuid;
+          if (netBalances[tName] !== undefined) netBalances[tName] -= Number(sDet[uuid]);
+        }
+      });
+
+      let debtors = [], creditors = [];
+      for (let n in netBalances) {
+        if (netBalances[n] < -0.1) debtors.push({ name: n, bal: netBalances[n] });
+        else if (netBalances[n] > 0.1) creditors.push({ name: n, bal: netBalances[n] });
+      }
+      debtors.sort((a, b) => a.bal - b.bal);
+      creditors.sort((a, b) => b.bal - a.bal);
+
+      let resultLines = [], d_i = 0, c_i = 0;
+      while (d_i < debtors.length && c_i < creditors.length) {
+        let d = debtors[d_i], c = creditors[c_i], amt = Math.min(Math.abs(d.bal), c.bal);
+        resultLines.push(`🪼 ${d.name} → ${c.name}\n   NT$${Math.round(amt).toLocaleString()}`);
+        d.bal += amt; c.bal -= amt;
+        if (Math.abs(d.bal) < 0.1) d_i++;
+        if (Math.abs(c.bal) < 0.1) c_i++;
+      }
+      return resultLines.length === 0 ? "All Settled 🫶" : resultLines.join("\n\n");
+    };
+
+    const syncLocalCache = () => {
+      if (!currentTripId || currentTripId === "null") return;
+      try {
+        const raw = localStorage.getItem("nomad_cache_" + currentTripId);
+        if (!raw) return;
+        const cached = JSON.parse(raw);
+        cached.expenses = ALL_EXPENSES;
+        cached.liveSummary = LIVE_SUMMARY;
+        localStorage.setItem("nomad_cache_" + currentTripId, JSON.stringify(cached));
+      } catch (e) {}
+    };
+
     const hapticVibrate = (pattern) => { 
       try {
         if (navigator.vibrate) navigator.vibrate(pattern);
@@ -354,7 +449,7 @@
       const bgColors = { success: 'bg-emerald-600', error: 'bg-rose-600', info: 'bg-gray-800' };
       const icons = { success: '✅', error: '⚠️', info: 'ℹ️' };
       toast.className = `${bgColors[type]} text-white px-4 py-3 rounded-xl shadow-lg text-sm font-bold flex items-center space-x-2 toast-enter pointer-events-auto`;
-      toast.innerHTML = `<span>` + icons[type] + `</span><span>` + message + `</span>`;
+      toast.innerHTML = `<span>` + icons[type] + `</span><span>` + escapeHtml(message) + `</span>`;
       container.appendChild(toast);
       requestAnimationFrame(() => { toast.classList.add('toast-enter-active'); toast.classList.remove('toast-enter'); });
       setTimeout(() => { toast.classList.add('toast-exit'); toast.classList.remove('toast-enter-active'); setTimeout(() => toast.remove(), 200); }, 3000);
@@ -409,7 +504,7 @@
        }
        
        if (e.target.value !== e.target.getAttribute('data-default')) {
-           const dateObj = new Date(e.target.value);
+           const dateObj = parseLocalDateTime(e.target.value);
            const m = String(dateObj.getMonth() + 1).padStart(2, '0');
            const d = String(dateObj.getDate()).padStart(2, '0');
            const hh = String(dateObj.getHours()).padStart(2, '0');
@@ -429,6 +524,13 @@
       document.getElementById('errorModal').classList.remove('hidden');
     }
 
+    function applyActiveTabStyle(tab) {
+      document.querySelectorAll('.tab-btn').forEach(btn => {
+         if (btn.dataset.tab === tab) { btn.className = 'tab-btn w-1/3 text-center py-2.5 text-teal-600 border-b-2 border-teal-600 cursor-pointer transition-colors bg-white font-bold'; }
+         else { btn.className = 'tab-btn w-1/3 text-center py-2.5 text-gray-400 border-b-2 border-transparent cursor-pointer transition-colors font-bold'; }
+      });
+    }
+
     function switchTab(tab) {
       if (IS_ARCHIVED && tab === 'add') return;
       hapticVibrate(50);
@@ -437,18 +539,14 @@
         const el = document.getElementById(`view-${t}`);
         if(el) el.style.display = t === tab ? 'flex' : 'none';
       });
-      document.querySelectorAll('.tab-btn').forEach(btn => {
-         if (btn.dataset.tab === tab) { btn.className = 'tab-btn w-1/3 text-center py-2.5 text-teal-600 border-b-2 border-teal-600 cursor-pointer transition-colors bg-white font-bold'; }
-         else { btn.className = 'tab-btn w-1/3 text-center py-2.5 text-gray-400 border-b-2 border-transparent cursor-pointer transition-colors font-bold'; }
-      });
+      applyActiveTabStyle(tab);
       if(tab === 'history' || tab === 'dashboard') { 
           bottomBar.classList.add('btn-hidden');
           appContainer.style.height = '100%'; 
           if(tab === 'history') {
+             renderHistory();
              if (needRefreshHistory) {
-                 refreshHistoryData();
-             } else {
-                 renderHistory();
+                 refreshHistoryData(true);
              }
           } 
       } else { 
@@ -475,7 +573,7 @@
       list.forEach(item => {
         let display = (type==='date') ? item.slice(5) : (uuidToNameMap[item] || item);
         let isActive = selectedArr.includes(item);
-        html += `<button type="button" onclick="toggleFilter('${type}', '${item}')" class="flex-shrink-0 filter-btn px-1.5 py-1 border rounded-md text-[11px] w-14 overflow-hidden whitespace-nowrap text-center ${isActive ? 'active bg-teal-50 border-teal-200 text-teal-700' : 'bg-white border-gray-200 text-gray-500'}">${display}</button>`;
+        html += `<button type="button" onclick="toggleFilter('${type}', '${escapeHtml(item)}')" class="flex-shrink-0 filter-btn px-1.5 py-1 border rounded-md text-[11px] w-14 overflow-hidden whitespace-nowrap text-center ${isActive ? 'active bg-teal-50 border-teal-200 text-teal-700' : 'bg-white border-gray-200 text-gray-500'}">${escapeHtml(display)}</button>`;
       });
       return html;
     }
@@ -503,24 +601,51 @@
       document.getElementById('splitterFilters').innerHTML = buildFilterHtml('splitter', MEMBER_LIST, selectedSplitters);
     }
 
-    async function refreshHistoryData() {
+    async function refreshHistoryData(silent = false) {
+        if (silent && isRefreshingHistory) return;
+        isRefreshingHistory = true;
+        const reqVersion = syncVersion;
         const container = document.getElementById('historyListContainer');
-        container.innerHTML = `<div class="text-center text-sm text-teal-600 py-10 animate-pulse font-bold flex flex-col items-center justify-center gap-3"><div class="w-6 h-6 border-2 border-teal-600 border-t-transparent rounded-full animate-spin"></div><div>正在同步最新帳目...</div></div>`;
+        if (!silent) {
+            container.innerHTML = `<div class="text-center text-sm text-teal-600 py-10 animate-pulse font-bold flex flex-col items-center justify-center gap-3"><div class="w-6 h-6 border-2 border-teal-600 border-t-transparent rounded-full animate-spin"></div><div>正在同步最新帳目...</div></div>`;
+        }
         try {
             const payload = { action: "initWeb", tripId: currentTripId, groupId: currentGroupId, userId: currentUserProfile.userId };
             const res = await fetch(GAS_WEB_APP_URL, { method: 'POST', body: JSON.stringify(payload) });
             const result = await res.json();
             if (result.status === "success") {
+                if (reqVersion !== syncVersion) return;
                 ALL_EXPENSES = result.expenses || [];
                 LIVE_SUMMARY = result.liveSummary || "";
                 localStorage.setItem("nomad_cache_" + currentTripId, JSON.stringify(result));
                 needRefreshHistory = false;
                 initHistoryFilters();
-                renderHistory();
+                if (currentTab === 'history') renderHistory();
+                if (!document.getElementById('summaryModal').classList.contains('hidden')) renderSummaryContent();
             } else throw new Error();
         } catch(e) {
-            showToast("同步失敗，顯示本地暫存資料", "error");
-            renderHistory();
+            if (!silent) {
+                showToast("同步失敗，顯示本地暫存資料", "error");
+                renderHistory();
+            }
+        } finally {
+            isRefreshingHistory = false;
+        }
+    }
+
+    async function refreshTripDataInPlace() {
+        localStorage.removeItem("nomad_cache_" + currentTripId);
+        try {
+            const payload = { action: "initWeb", tripId: currentTripId, groupId: currentGroupId, userId: currentUserProfile.userId };
+            const res = await fetch(GAS_WEB_APP_URL, { method: 'POST', body: JSON.stringify(payload) });
+            const result = await res.json();
+            if (result.status === "success") {
+                localStorage.setItem("nomad_cache_" + currentTripId, JSON.stringify(result));
+                applyServerDataToUI(result, false);
+                needRefreshHistory = false;
+            } else throw new Error(result.message || "資料同步失敗");
+        } catch(e) {
+            showToast(e.message || "資料同步失敗，請重新整理", "error");
         }
     }
 
@@ -562,13 +687,13 @@
 
           if (exp.date !== currentGroupDate) {
              currentGroupDate = exp.date;
-             htmlOutput += `<div class="text-xs font-bold text-gray-500 mt-2 mb-1.5 flex items-center gap-1"><span class="text-base">📅</span> ${currentGroupDate.slice(5)}</div>`;
+             htmlOutput += `<div class="text-xs font-bold text-gray-500 mt-2 mb-1.5 flex items-center gap-1"><span class="text-base">📅</span> ${escapeHtml(currentGroupDate.slice(5))}</div>`;
           }
 
           let payerDisplay = uuidToNameMap[exp.payer] || exp.payer;
           let splitStr = Object.entries(splitObj).filter(([k,v]) =>Number(v)>0).map(([k,v]) => {
               const displayV = Number(v) % 1 === 0 ? Number(v).toLocaleString() : Number(v).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
-              return `<span class="font-medium text-teal-600">${uuidToNameMap[k] || k} </span><span class="font-mono tabular-nums text-teal-600 ml-0.5">${displayV}</span>`;
+              return `<span class="font-medium text-teal-600">${escapeHtml(uuidToNameMap[k] || k)} </span><span class="font-mono tabular-nums text-teal-600 ml-0.5">${displayV}</span>`;
           }).join(' <span class="text-teal-200/60">|</span> ');
 
           const displayRawAmt = Number(exp.rawAmount) % 1 === 0 ? Number(exp.rawAmount).toLocaleString() : Number(exp.rawAmount).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
@@ -577,8 +702,8 @@
             <div class="bg-white px-3 py-2 rounded-lg shadow-sm border border-gray-100 flex justify-between items-start relative hover:shadow-md transition-shadow">
               
               <div class="flex-1 min-w-0 pr-2 flex flex-col gap-0.5">
-                <h4 class="text-base font-bold text-gray-800 truncate leading-tight flex items-center">${exp.desc}</h4>
-                <div class="text-[11px] text-gray-500 leading-tight mt-0.5">👤 ${payerDisplay} 付</div>
+                <h4 class="text-base font-bold text-gray-800 truncate leading-tight flex items-center">${escapeHtml(exp.desc)}</h4>
+                <div class="text-[11px] text-gray-500 leading-tight mt-0.5">👤 ${escapeHtml(payerDisplay)} 付</div>
                 <div class="text-[11px] mt-0.5 split-detail whitespace-normal break-words leading-tight">
                   ${splitStr}
                 </div>
@@ -586,7 +711,7 @@
               
               <div class="flex flex-col items-end shrink-0 pr-5 self-center">
                 <div class="text-base font-bold text-teal-600 font-mono tabular-nums leading-tight">
-                  ${displayRawAmt} <span class="text-[10px] text-teal-400 font-sans font-normal">${exp.currency}</span>
+                  ${displayRawAmt} <span class="text-[10px] text-teal-400 font-sans font-normal">${escapeHtml(exp.currency)}</span>
                 </div>
                 <div class="text-[11px] text-gray-400 font-mono tabular-nums leading-tight mt-0.5">
                   ≈ NT$ ${exp.twdAmount.toLocaleString()}
@@ -594,7 +719,7 @@
               </div>
               
               ${!IS_ARCHIVED ?
-              `<button onclick="event.stopPropagation(); promptDelete('${exp.id}', '${exp.date}', '${exp.desc}', ${exp.rawAmount}, '${exp.currency}', '${exp.tripId}')" class="absolute right-0 top-1/2 -translate-y-1/2 text-gray-300 hover:text-rose-400 p-1.5 text-[10px] opacity-50 hover:opacity-100 active:bg-rose-50 rounded-lg transition-all">🗑️</button>` : ''}
+              `<button onclick="event.stopPropagation(); promptDeleteById('${escapeHtml(exp.id)}')" class="absolute right-0 top-1/2 -translate-y-1/2 text-gray-300 hover:text-rose-400 p-1.5 text-[10px] opacity-50 hover:opacity-100 active:bg-rose-50 rounded-lg transition-all">🗑️</button>` : ''}
             </div>
           `;
         }
@@ -606,10 +731,17 @@
     }
 
     let pendingDeleteId = null, pendingTripId = null, pendingDeleteDate = null, pendingDeleteDesc = null, pendingDeleteAmount = null, pendingDeleteCurrency = null;
+
+    function promptDeleteById(expId) {
+      const exp = ALL_EXPENSES.find(e => String(e.id) === String(expId));
+      if (!exp) return showToast("查無此帳目", "error");
+      promptDelete(exp.id, exp.date, exp.desc, Number(exp.rawAmount), exp.currency, exp.tripId || currentTripId);
+    }
+
     function promptDelete(id, date, desc, amount, currency, tripId) {
       hapticVibrate([50, 50]);
       pendingDeleteId = id;
-      pendingTripId = tripId;
+      pendingTripId = tripId || currentTripId;
       pendingDeleteDate = date;
       pendingDeleteDesc = desc;
       pendingDeleteAmount = amount;
@@ -633,33 +765,44 @@
       if(!pendingDeleteId) return;
       hapticVibrate(50);
       const btn = document.getElementById('confirmDeleteBtn');
+      const targetDeleteId = pendingDeleteId;
+      const targetDeleteDate = pendingDeleteDate;
+      const targetDeleteDesc = pendingDeleteDesc;
+      const targetDeleteAmount = pendingDeleteAmount;
+      const targetDeleteCurrency = pendingDeleteCurrency;
       btn.innerText = "處理中..."; btn.disabled = true;
       try {
-        const payload = { action: "deleteExpense", expenseId: pendingDeleteId, userId: currentUserProfile.userId, tripId: pendingTripId };
+        const payload = { action: "deleteExpense", expenseId: targetDeleteId, userId: currentUserProfile.userId, tripId: pendingTripId || currentTripId };
         const res = await fetch(GAS_WEB_APP_URL, { method: 'POST', body: JSON.stringify(payload) });
         const result = await res.json();
         if (result.status === "success") {
            showToast("撤銷成功", "success");
            
-           // 🟢 組合新的 LINE 極簡推播格式 (脫鉤網頁 UI)
-           let msg = `🗑️ ${localAlias || currentUserProfile.displayName} 撤銷了${pendingDeleteDesc}\n${pendingDeleteDate} | ${pendingDeleteCurrency} ${pendingDeleteAmount.toLocaleString()}`;
-           // 🟢 注入零寬字元隱形結界，防堵 LINE 撤銷推播藍字
+           // 組合新的 LINE 極簡推播格式 (脫鉤網頁 UI)
+           let msg = `🗑️ ${localAlias || currentUserProfile.displayName} 撤銷了${targetDeleteDesc}\n${targetDeleteDate} | ${targetDeleteCurrency} ${targetDeleteAmount.toLocaleString()}`;
+           // 注入零寬字元隱形結界，防堵 LINE 撤銷推播藍字
            let safeMsg = msg.replace(/([-\/.,])/g, '$1\u200B');
            
            // 發送推播 (不使用 await 阻塞畫面)
            liff.sendMessages([{ type: 'text', text: safeMsg }]).catch(e => console.warn(e));
            
-           // 🟢 關閉彈窗、清除舊快取、呼叫無痛局部刷新
+           // 關閉彈窗、本地即時移除並重算快取，背景靜默對齊
            closeDeleteModal();
-           localStorage.removeItem("nomad_cache_" + currentTripId);
-           refreshHistoryData();
+           ALL_EXPENSES = ALL_EXPENSES.filter(e => String(e.id) !== String(targetDeleteId));
+           LIVE_SUMMARY = computeLocalSummary();
+           syncVersion++;
+           syncLocalCache();
+           needRefreshHistory = true;
+           initHistoryFilters();
+           renderHistory();
+           refreshHistoryData(true);
            
-           // 🟢 重置按鈕狀態，解除實體鎖定
+           // 重置按鈕狀態，解除實體鎖定
            btn.innerText = "確定撤銷";
            btn.disabled = false;
-        } else throw new Error();
+        } else throw new Error(result.message || "無權限或撤銷失敗");
       } catch(e) { 
-          showToast("無權限或撤銷失敗", "error"); 
+          showToast(e.message || "無權限或撤銷失敗", "error"); 
           hapticVibrate([50, 50, 50]); 
           closeDeleteModal(); 
           btn.innerText = "確定撤銷"; 
@@ -668,27 +811,34 @@
     }
     
     function renderMembersManagement() {
-       if (!IS_CREATOR && currentUserProfile.userId !== ADMIN_USER_ID) return;
+       if (!IS_CREATOR) return;
        document.getElementById('memberManagementArea').style.display = 'block';
        const container = document.getElementById('memberListContainer');
        let html = '';
        
        let involved = new Set();
+       let involvedNames = new Set();
        ALL_EXPENSES.forEach(exp => {
            involved.add(exp.payer);
+           if (uuidToNameMap[exp.payer]) involvedNames.add(uuidToNameMap[exp.payer]);
            try {
                let splits = JSON.parse(exp.splitDetail);
-               for(let k in splits) { if (Number(splits[k]) > 0) involved.add(k); }
+               for(let k in splits) {
+                   if (Number(splits[k]) > 0) {
+                       involved.add(k);
+                       if (uuidToNameMap[k]) involvedNames.add(uuidToNameMap[k]);
+                   }
+               }
            } catch(e){}
        });
        MEMBER_LIST.forEach(id => {
            let displayName = uuidToNameMap[id] || id;
-           let canDelete = !involved.has(id) && id !== currentUserProfile.userId; 
+           let canDelete = !involved.has(id) && !involvedNames.has(displayName) && id !== currentUserProfile.userId; 
            html += `
              <div class="flex justify-between items-center bg-white p-2.5 rounded-lg border border-gray-100 shadow-sm">
-                 <span class="text-sm font-medium text-gray-700">${displayName}</span>
+                 <span class="text-sm font-medium text-gray-700">${escapeHtml(displayName)}</span>
                  ${canDelete && !IS_ARCHIVED ? 
-                     `<button type="button" onclick="promptRemoveMember('${id}', '${displayName}')" class="text-xs text-rose-500 bg-rose-50 px-3 py-1.5 rounded-lg border border-rose-100 active:bg-rose-100">移除</button>` : 
+                     `<button type="button" onclick="promptRemoveMember('${escapeHtml(id)}')" class="text-xs text-rose-500 bg-rose-50 px-3 py-1.5 rounded-lg border border-rose-100 active:bg-rose-100">移除</button>` : 
                      `<span class="text-[10px] text-gray-400 bg-gray-50 px-2 py-1 rounded">${IS_ARCHIVED ? '已封存' : '無法移除(有關聯)'}</span>`
                  }
              </div>`;
@@ -699,8 +849,9 @@
     let pendingRemoveId = null, pendingRemoveName = null;
     function promptRemoveMember(id, name) {
        hapticVibrate(50);
-       pendingRemoveId = id; pendingRemoveName = name;
-       document.getElementById('evictTargetName').innerText = name;
+       pendingRemoveId = id;
+       pendingRemoveName = name || uuidToNameMap[id] || id;
+       document.getElementById('evictTargetName').innerText = pendingRemoveName;
        document.getElementById('evictModal').classList.remove('hidden');
     }
     function closeEvictModal() {
@@ -714,15 +865,28 @@
        const btn = document.getElementById('confirmEvictBtn');
        btn.innerText = "處理中..."; btn.disabled = true;
        try {
-         const payload = { action: "removeMember", tripId: currentTripId, targetId: pendingRemoveId, userId: currentUserProfile.userId };
+         const payload = { action: "removeMember", tripId: currentTripId, targetId: pendingRemoveId, userId: currentUserProfile.userId, idToken: getLiffIdToken() };
          const res = await fetch(GAS_WEB_APP_URL, { method: 'POST', body: JSON.stringify(payload) });
          const result = await res.json();
          if (result.status === "success") {
             showToast("已成功移除團員", "success");
-            setTimeout(() => window.location.reload(), 1000); 
-         } else throw new Error(result.message);
-       } catch(e) { showToast(e.message || "移除失敗", "error"); hapticVibrate([50, 50, 50]); closeEvictModal();
-       btn.innerText = "確定移除"; btn.disabled = false; }
+            closeEvictModal();
+            btn.innerText = "確定移除"; btn.disabled = false;
+            await refreshTripDataInPlace();
+         } else {
+            if (!handleTokenExpiredIfNeeded(result)) {
+               showToast(result.message || "移除失敗", "error");
+            }
+            hapticVibrate([50, 50, 50]);
+            closeEvictModal();
+            btn.innerText = "確定移除"; btn.disabled = false;
+         }
+       } catch(e) {
+          showToast(e.message || "移除失敗", "error");
+          hapticVibrate([50, 50, 50]);
+          closeEvictModal();
+          btn.innerText = "確定移除"; btn.disabled = false;
+       }
     }
 
     function triggerAddManual() {
@@ -734,28 +898,33 @@
     function closeManualModal() {
        document.getElementById('manualMemberModal').classList.add('hidden');
     }
-    function submitManualMember() {
+    async function submitManualMember() {
        if (IS_ARCHIVED) { closeManualModal(); return showToast("已封存旅程無法新增團員", "error"); }
        const name = document.getElementById('manualNameInput').value.trim();
        if (!name) return showToast("請輸入暱稱", "error");
        
-       // 🟢 鎖定新增按鈕
        const btn = document.querySelector('button[onclick="submitManualMember()"]');
        btn.innerText = "處理中..."; btn.disabled = true;
        
-       const payload = { action: "addManualMember", tripId: currentTripId, realName: name, userId: currentUserProfile.userId };
-       fetch(GAS_WEB_APP_URL, { method: 'POST', body: JSON.stringify(payload) })
-         .then(res => res.json())
-         .then(res => {
-            if (res.status === "success") {
-               showToast("成功新增手動旅伴！", "success");
-               closeManualModal();
-               setTimeout(() => window.location.reload(), 1000);
-             } else throw new Error(res.message);
-         }).catch(e => {
-            showToast(e.message, "error");
+       try {
+         const payload = { action: "addManualMember", tripId: currentTripId, realName: name, userId: currentUserProfile.userId, idToken: getLiffIdToken() };
+         const res = await fetch(GAS_WEB_APP_URL, { method: 'POST', body: JSON.stringify(payload) });
+         const result = await res.json();
+         if (result.status === "success") {
+            showToast("成功新增手動旅伴！", "success");
+            closeManualModal();
             btn.innerText = "確定新增"; btn.disabled = false;
-         });
+            await refreshTripDataInPlace();
+         } else {
+            if (!handleTokenExpiredIfNeeded(result)) {
+               showToast(result.message || "新增失敗", "error");
+            }
+            btn.innerText = "確定新增"; btn.disabled = false;
+         }
+       } catch(e) {
+         showToast(e.message || "新增失敗", "error");
+         btn.innerText = "確定新增"; btn.disabled = false;
+       }
     }
 
     function renderCurrencyChips() {
@@ -770,7 +939,7 @@
           if (c === localDefaultCurrency) stateClass = 'default';
           else if (localSupportedCurrencies.has(c)) stateClass = 'selected';
           html += `<button type="button" 
-          onclick="handleChipClick('${c}')" class="chip-btn ${stateClass}">${c}</button>`;
+          onclick="handleChipClick('${escapeHtml(c)}')" class="chip-btn ${stateClass}">${escapeHtml(c)}</button>`;
        });
        
        let twdClass = (localDefaultCurrency === 'TWD') ?
@@ -811,6 +980,9 @@
         let rate = parseFloat(document.getElementById('setNewRate').value.replace(/,/g, ''));
 
         if (code.length !== 3) return showToast("請輸入3碼英文幣別代碼", "error");
+        if (code === 'TWD' || Object.prototype.hasOwnProperty.call(RATE_MATRIX, code)) {
+            return showToast(`${code} 已存在於系統幣別中，請直接點選上方標籤`, "error");
+        }
         if (!rate || isNaN(rate) || rate <= 0) return showToast("請輸入有效匯率", "error");
 
         RATE_MATRIX[code] = rate;
@@ -850,25 +1022,40 @@
       container.innerHTML = "";
       MEMBER_LIST.forEach(id => {
         const name = uuidToNameMap[id] || id;
+        const safeId = escapeHtml(id);
+        const safeCurrency = escapeHtml(currency);
         const row = document.createElement('div'); row.className = "flex items-center justify-between bg-white border border-gray-100 h-10 px-3 rounded-lg shadow-sm transition-colors"; let inputHtml = "";
         let backup = stateBackup[id] || { checked: true, value: "" };
 
         if (mode === "EQUAL") { 
           row.setAttribute('onclick', 'toggleCheckbox(this)'); row.classList.add('cursor-pointer', 'active:bg-teal-50'); 
-          inputHtml = `<div class="flex items-center space-x-3"><span class="live-result text-xs font-bold text-teal-500 w-16 text-right font-mono tabular-nums tracking-tight"></span><input type="checkbox" data-id="${id}" class="split-checkbox w-5 h-5 rounded border-gray-300 pointer-events-none" style="accent-color:#14B8A6;" ${backup.checked ? 'checked' : ''}></div>`; 
+          inputHtml = `<div class="flex items-center space-x-3"><span class="live-result text-xs font-bold text-teal-500 w-16 text-right font-mono tabular-nums tracking-tight"></span><input type="checkbox" data-id="${safeId}" class="split-checkbox w-5 h-5 rounded border-gray-300 pointer-events-none" style="accent-color:#14B8A6;" ${backup.checked ? 'checked' : ''}></div>`; 
         } 
         else if (mode === "EXACT") { 
-          inputHtml = `<div class="flex items-center"><input type="text" data-id="${id}" inputmode="decimal" autocomplete="off" autocorrect="off" spellcheck="false" value="${backup.value}" placeholder="0" class="split-input live-trigger w-20 text-right bg-gray-50 border border-gray-200 rounded h-7 px-2 text-sm focus:outline-none focus:bg-white focus:border-teal-400 font-mono tabular-nums transition-colors"><span class="text-[10px] text-gray-400 ml-1 w-6">${currency}</span></div>`;
+          inputHtml = `<div class="flex items-center"><input type="text" data-id="${safeId}" inputmode="decimal" autocomplete="off" autocorrect="off" spellcheck="false" value="${escapeHtml(backup.value)}" placeholder="0" class="split-input live-trigger w-20 text-right bg-gray-50 border border-gray-200 rounded h-7 px-2 text-sm focus:outline-none focus:bg-white focus:border-teal-400 font-mono tabular-nums transition-colors"><span class="text-[10px] text-gray-400 ml-1 w-6">${safeCurrency}</span></div>`;
         } 
         else if (mode === "SHARE") { 
           let shareVal = backup.value || "1";
-          inputHtml = `<div class="flex items-center space-x-2"><span class="live-result text-xs font-bold text-teal-500 w-14 text-right font-mono tabular-nums tracking-tight"></span><div class="flex items-center"><input type="text" data-id="${id}" inputmode="decimal" autocomplete="off" autocorrect="off" spellcheck="false" value="${shareVal}" class="split-input live-trigger w-12 text-center bg-gray-50 border border-gray-200 rounded h-7 px-2 text-sm focus:outline-none focus:bg-white focus:border-teal-400 font-mono tabular-nums transition-colors"><span class="text-[10px] text-gray-400 ml-1">份</span></div></div>`;
+          inputHtml = `<div class="flex items-center space-x-2"><span class="live-result text-xs font-bold text-teal-500 w-14 text-right font-mono tabular-nums tracking-tight"></span><div class="flex items-center"><input type="text" data-id="${safeId}" inputmode="decimal" autocomplete="off" autocorrect="off" spellcheck="false" value="${escapeHtml(shareVal)}" class="split-input live-trigger w-12 text-center bg-gray-50 border border-gray-200 rounded h-7 px-2 text-sm focus:outline-none focus:bg-white focus:border-teal-400 font-mono tabular-nums transition-colors"><span class="text-[10px] text-gray-400 ml-1">份</span></div></div>`;
         } 
         else if (mode === "PERCENT") { 
-          inputHtml = `<div class="flex items-center space-x-2"><span class="live-result text-xs font-bold text-teal-500 w-14 text-right font-mono tabular-nums tracking-tight"></span><div class="flex items-center"><input type="text" data-id="${id}" inputmode="decimal" autocomplete="off" autocorrect="off" spellcheck="false" value="${backup.value}" placeholder="0" class="split-input live-trigger w-12 text-right bg-gray-50 border border-gray-200 rounded h-7 px-2 text-sm focus:outline-none focus:bg-white focus:border-teal-400 font-mono tabular-nums transition-colors"><span class="text-[10px] text-gray-400 ml-1">%</span></div></div>`;
+          inputHtml = `<div class="flex items-center space-x-2"><span class="live-result text-xs font-bold text-teal-500 w-14 text-right font-mono tabular-nums tracking-tight"></span><div class="flex items-center"><input type="text" data-id="${safeId}" inputmode="decimal" autocomplete="off" autocorrect="off" spellcheck="false" value="${escapeHtml(backup.value)}" placeholder="0" class="split-input live-trigger w-12 text-right bg-gray-50 border border-gray-200 rounded h-7 px-2 text-sm focus:outline-none focus:bg-white focus:border-teal-400 font-mono tabular-nums transition-colors"><span class="text-[10px] text-gray-400 ml-1">%</span></div></div>`;
         }
-        row.innerHTML = `<span class="text-sm font-medium text-gray-700 pointer-events-none truncate w-24">${name}</span>${inputHtml}`; container.appendChild(row);
+        row.innerHTML = `<span class="text-sm font-medium text-gray-700 pointer-events-none truncate w-24">${escapeHtml(name)}</span>${inputHtml}`; container.appendChild(row);
       });
+    }
+
+    function hasNegativeSplitInput() {
+      let hasNeg = false;
+      document.querySelectorAll('.split-input').forEach(input => {
+        const rawStr = input.value.trim().replace(/,/g, '');
+        if (!rawStr) return;
+        const val = parseFloat(rawStr);
+        if (rawStr.startsWith('-') || (!isNaN(val) && val < 0)) {
+          hasNeg = true;
+        }
+      });
+      return hasNeg;
     }
 
     function calculateLivePreview() {
@@ -899,6 +1086,15 @@
          btn.className = "w-full bg-teal-500 text-white font-bold text-base rounded-xl py-3 shadow-md animate-pulse";
          btn.innerText = "⏳ 正在對齊數據...";
          btn.disabled = true;
+         return;
+      }
+
+      if (mode !== "EQUAL" && hasNegativeSplitInput()) {
+         statusBar.innerHTML = `<span class="text-rose-500">❌ 不可輸入負數</span>`;
+         btn.className = "w-full bg-gray-200 text-gray-500 font-bold text-base rounded-xl py-3 shadow-sm transition-all duration-200";
+         btn.innerText = "🔒 數值不可為負數";
+         btn.disabled = true;
+         Array.from(rows).forEach(row => { const res = row.querySelector('.live-result'); if(res) res.innerText = "-"; });
          return;
       }
 
@@ -938,14 +1134,14 @@
             isCalculationValid = true;
         } 
         else if (diff > 0) { 
-            statusBar.innerHTML = `<span class="text-teal-500">尚差 ${diff.toFixed(multiplier === 1 ? 0 : 2)} ${currency}</span>`;
+            statusBar.innerHTML = `<span class="text-teal-500">尚差 ${diff.toFixed(multiplier === 1 ? 0 : 2)} ${escapeHtml(currency)}</span>`;
             btn.className = "w-full bg-gray-200 text-gray-500 font-bold text-base rounded-xl py-3 shadow-sm transition-all duration-200"; 
             btn.innerText = `🔒 尚差 ${diff.toFixed(multiplier === 1 ? 0 : 2)}`;
             btn.disabled = true;
             return;
         } 
         else { 
-            statusBar.innerHTML = `<span class="text-rose-500">❌ 超出 ${Math.abs(diff).toFixed(multiplier === 1 ? 0 : 2)} ${currency}</span>`;
+            statusBar.innerHTML = `<span class="text-rose-500">❌ 超出 ${Math.abs(diff).toFixed(multiplier === 1 ? 0 : 2)} ${escapeHtml(currency)}</span>`;
             btn.className = "w-full bg-gray-200 text-gray-500 font-bold text-base rounded-xl py-3 shadow-sm transition-all duration-200"; 
             btn.innerText = `🔒 金額超出`;
             btn.disabled = true;
@@ -1009,7 +1205,6 @@
               btn.disabled = true;
           } else {
               const isNotify = document.getElementById('notifyGroupCb').checked;
-              // 🟢 統一使用系統標準 Teal 綠色，拔除灰色視覺干擾
               btn.className = "w-full bg-teal-600 text-white font-bold text-base rounded-xl py-3 shadow-md transition-all active:scale-[0.98]";
               btn.innerText = isNotify ? "💾 儲存並同步至群組" : "💾 靜默儲存 (不推播)";
               btn.disabled = false;
@@ -1021,13 +1216,25 @@
        if (IS_ARCHIVED && currentTab === 'settings') return showToast("已封存旅程無法修改設定", "error");
        
        if (!isSyncComplete && currentTab === 'add') {
+          if (isWaitingForSyncSubmit) return;
+          isWaitingForSyncSubmit = true;
           hapticVibrate([100, 50, 100]);
           const btn = document.getElementById('submitBtn');
+          btn.disabled = true;
           btn.innerText = "⏳ 同步帳目中，請稍候...";
-          let checkInterval = setInterval(() => {
+          const waitStart = Date.now();
+          syncWaitInterval = setInterval(() => {
               if (isSyncComplete) {
-                 clearInterval(checkInterval);
+                 clearInterval(syncWaitInterval);
+                 syncWaitInterval = null;
+                 isWaitingForSyncSubmit = false;
                  submitExpense();
+              } else if (Date.now() - waitStart >= 10000) {
+                 clearInterval(syncWaitInterval);
+                 syncWaitInterval = null;
+                 isWaitingForSyncSubmit = false;
+                 showToast("資料庫同步逾時，請重新整理後再試", "error");
+                 calculateLivePreview();
               }
           }, 300);
           return;
@@ -1055,6 +1262,7 @@
         const payload = { 
            action: IS_DRAFT ? "createTrip" : "updateTrip", 
            tripId: currentTripId, groupId: currentGroupId, userId: currentUserProfile.userId, 
+           idToken: getLiffIdToken(),
            tripName: name, startDate: start, endDate: end, defaultCurrency: defCur, currencies: curStr, 
            customRates: localCustomRates 
         };
@@ -1083,8 +1291,15 @@
            } else {
              setTimeout(()=> window.location.reload(), 800);
            }
-        } else throw new Error(result.message);
-      } catch (e) { showToast(e.message, "error");
+        } else {
+           if (!handleTokenExpiredIfNeeded(result)) {
+              showToast(result.message || "儲存失敗", "error");
+           }
+           hapticVibrate([50, 50, 50]);
+           btn.disabled = false;
+           btn.innerText = IS_DRAFT ? "🚀 確認開團並公告" : "💾 儲存修改";
+        }
+      } catch (e) { showToast(e.message || "儲存失敗", "error");
       hapticVibrate([50, 50, 50]); btn.disabled = false; btn.innerText = IS_DRAFT ? "🚀 確認開團並公告" : "💾 儲存修改";
       }
     }
@@ -1098,6 +1313,7 @@
       const multiplier = ['TWD', 'JPY', 'KRW', 'VND', 'IDR', 'PHP', 'CLP', 'COP'].includes(currency.toUpperCase()) ? 1 : 100;
       
       if (rawAmount <= 0) return showToast("請輸入有效金額", "error");
+      if (mode !== "EQUAL" && hasNegativeSplitInput()) return showToast("分帳數值不可為負數", "error");
       
       if (mode === "EQUAL") {
          const checked = document.querySelectorAll('.split-checkbox:checked');
@@ -1202,20 +1418,44 @@
 
       btn.disabled = true; btn.innerText = "⏳ 儲存交易中...";
       try {
-        // 🟢 針對 Google Sheets 強制轉型問題進行防禦（若開頭為數字或計算符號，補上單引號）
+        // 針對 Google Sheets 強制轉型問題進行防禦（若開頭為數字或計算符號，補上單引號）
         const dbDesc = /^[\d=+\-@#]/.test(desc) ? "'" + desc : desc;
+        const splitDetailStr = JSON.stringify(splitDetailObj);
+        const displaySplitLocalStr = JSON.stringify(displaySplitLocalObj);
 
         const payload = { 
-            action: "addExpense", tripId: currentTripId, groupId: currentGroupId, payerUserId: selectedPayerId, 
+            action: "addExpense", tripId: currentTripId, groupId: currentGroupId, userId: currentUserProfile.userId, payerUserId: selectedPayerId, 
             description: dbDesc, rawAmount: rawAmount, currency: currency, exchangeRate: CURRENT_RATE, splitMode: mode, 
-            splitDetailString: JSON.stringify(splitDetailObj), displaySplitLocalString: JSON.stringify(displaySplitLocalObj),
+            splitDetailString: splitDetailStr, displaySplitLocalString: displaySplitLocalStr,
             customDateTime: formattedConsumeTime
         };
         const res = await fetch(GAS_WEB_APP_URL, { method: 'POST', body: JSON.stringify(payload) }); const result = await res.json();
         if (result.status === "success") {
           showToast("儲存成功！", "success");
+
+          // 本地增量合併並即時重算結算與快取，切至明細與結算 0ms 即時顯示
+          const parsedConsume = parseLocalDateTime(rawConsumeTime);
+          const localDateStr = `${parsedConsume.getFullYear()}/${String(parsedConsume.getMonth() + 1).padStart(2, '0')}/${String(parsedConsume.getDate()).padStart(2, '0')}`;
+          const localTimeStr = `${String(parsedConsume.getHours()).padStart(2, '0')}:${String(parsedConsume.getMinutes()).padStart(2, '0')}`;
+          ALL_EXPENSES.unshift({
+            id: result.expenseId,
+            tripId: currentTripId,
+            date: localDateStr,
+            sortTime: parsedConsume.getTime(),
+            time: localTimeStr,
+            payer: selectedPayerId,
+            desc: desc,
+            rawAmount: rawAmount,
+            currency: currency,
+            twdAmount: totalTwd,
+            splitDetail: splitDetailStr,
+            displaySplitLocal: displaySplitLocalStr
+          });
+          LIVE_SUMMARY = computeLocalSummary();
+          syncVersion++;
+          syncLocalCache();
+          initHistoryFilters();
           needRefreshHistory = true;
-          localStorage.removeItem("nomad_cache_" + currentTripId);
           
           const isNotify = document.getElementById('notifyGroupCb').checked;
           if (isNotify) {
@@ -1247,58 +1487,65 @@
           
           renderSplitDetailAdd(); 
           calculateLivePreview();
-        } else throw new Error();
-      } catch (err) { showToast("網絡通訊錯誤，請重試", "error"); hapticVibrate([50, 50, 50]); btn.disabled = false; btn.innerText = "💾 儲存並同步至群組";
+        } else throw new Error(result.message || "網絡通訊錯誤，請重試");
+      } catch (err) {
+        showToast(err.message || "網絡通訊錯誤，請重試", "error");
+        hapticVibrate([50, 50, 50]);
+        calculateLivePreview();
       }
     }
 
     async function sendInviteLink() {
       hapticVibrate(50);
-      try {
-         const name = document.getElementById('setTripName').value.trim();
-         const start = document.getElementById('setStartDate').value.replace(/-/g, '/');
-         const end = document.getElementById('setEndDate').value.replace(/-/g, '/');
-         const tripUrl = `https://liff.line.me/${MY_LIFF_ID}?tripId=${currentTripId}`;
-         if (!name) return showToast("旅程名稱不可為空", "error");
-         
-         if (currentGroupId && currentGroupId === tripGroupId) {
-             liff.sendMessages([{
-                 type: 'flex', altText: `開啟帳本｜${name}`,
-                 contents: {
-                   type: 'bubble', size: 'kilo',
-                   body: {
-                     type: 'box', layout: 'vertical', backgroundColor: '#FFFDF8',
-                     contents: [
-                       { type: 'text', text: `✈️ ${name}`, weight: 'bold', size: 'lg' },
-                       { type: 'text', text: `📅 ${start || '未設定'} ~ ${end || '未設定'}`, size: 'sm', color: '#888888', margin: 'md' },
-                       { type: 'text', text: 'Stay NoMad. Split the bill.', size: 'sm', color: '#888888', margin: 'md' }
-                     ]
-                   },
-                   footer: { type: 'box', layout: 'vertical', contents: [{ type: 'button', height: 'sm', color: '#0D9488', style: 'primary', action: { type: 'uri', label: '開啟帳本', uri: tripUrl } }] }
-                 }
-             }]).catch(e => console.warn("LIFF推播失敗", e));
-             showToast("已將帳本卡片重發至群組", "success");
-         } else {
-             const btn = document.querySelector('button[onclick="sendInviteLink()"]');
-             const originalText = btn.innerText;
-             btn.innerText = "⏳ 遠端空投中...";
-             btn.disabled = true;
-             
-             const res = await fetch(GAS_WEB_APP_URL, { 
-                 method: 'POST', 
-                 body: JSON.stringify({ action: "resendInvitePush", tripId: currentTripId, startDate: start, endDate: end }) 
-             });
-             const result = await res.json();
-             
-             if (result.status === "success") {
-                 showToast("遠端空投成功！", "success");
-             } else {
-                 throw new Error(result.message || "空投失敗");
-             }
-             btn.innerText = originalText;
-             btn.disabled = false;
-         }
-      } catch(e) { showToast(e.message || "發送失敗", "error"); }
+      const name = document.getElementById('setTripName').value.trim();
+      const start = document.getElementById('setStartDate').value.replace(/-/g, '/');
+      const end = document.getElementById('setEndDate').value.replace(/-/g, '/');
+      const tripUrl = `https://liff.line.me/${MY_LIFF_ID}?tripId=${currentTripId}`;
+      if (!name) return showToast("旅程名稱不可為空", "error");
+      
+      if (currentGroupId && currentGroupId === tripGroupId) {
+          liff.sendMessages([{
+              type: 'flex', altText: `開啟帳本｜${name}`,
+              contents: {
+                type: 'bubble', size: 'kilo',
+                body: {
+                  type: 'box', layout: 'vertical', backgroundColor: '#FFFDF8',
+                  contents: [
+                    { type: 'text', text: `✈️ ${name}`, weight: 'bold', size: 'lg' },
+                    { type: 'text', text: `📅 ${start || '未設定'} ~ ${end || '未設定'}`, size: 'sm', color: '#888888', margin: 'md' },
+                    { type: 'text', text: 'Stay NoMad. Split the bill.', size: 'sm', color: '#888888', margin: 'md' }
+                  ]
+                },
+                footer: { type: 'box', layout: 'vertical', contents: [{ type: 'button', height: 'sm', color: '#0D9488', style: 'primary', action: { type: 'uri', label: '開啟帳本', uri: tripUrl } }] }
+              }
+          }]).catch(e => console.warn("LIFF推播失敗", e));
+          showToast("已將帳本卡片重發至群組", "success");
+      } else {
+          const btn = document.querySelector('button[onclick="sendInviteLink()"]');
+          const originalText = btn.innerText;
+          btn.innerText = "⏳ 遠端空投中...";
+          btn.disabled = true;
+          try {
+              const res = await fetch(GAS_WEB_APP_URL, { 
+                  method: 'POST', 
+                  body: JSON.stringify({ action: "resendInvitePush", tripId: currentTripId, userId: currentUserProfile.userId, idToken: getLiffIdToken(), startDate: start, endDate: end }) 
+              });
+              const result = await res.json();
+              
+              if (result.status === "success") {
+                  showToast("遠端空投成功！", "success");
+              } else {
+                  if (!handleTokenExpiredIfNeeded(result)) {
+                      showToast(result.message || "空投失敗", "error");
+                  }
+              }
+          } catch(e) {
+              showToast(e.message || "發送失敗", "error");
+          } finally {
+              btn.innerText = originalText;
+              btn.disabled = false;
+          }
+      }
     }
 
     function promptArchiveTrip() { hapticVibrate(50);
@@ -1309,7 +1556,7 @@
       const btn = document.getElementById('confirmArchiveBtn');
       btn.innerText = "處理中..."; btn.disabled = true;
       try {
-        const payload = { action: "archiveTrip", tripId: currentTripId, userId: currentUserProfile.userId };
+        const payload = { action: "archiveTrip", tripId: currentTripId, userId: currentUserProfile.userId, idToken: getLiffIdToken() };
         const res = await fetch(GAS_WEB_APP_URL, { method: 'POST', body: JSON.stringify(payload) }); const result = await res.json();
         if (result.status === "success") {
            showToast("結團成功！", "success");
@@ -1318,7 +1565,7 @@
            const tripName = document.getElementById('tripNameDisplay').innerText.replace(/📦|✈️/g, '').trim().split('\n')[0];
            const tripUrl = `https://liff.line.me/${MY_LIFF_ID}?tripId=${currentTripId}`;
            
-           // 🟢 結團成功後再關閉彈窗
+           // 結團成功後再關閉彈窗
            closeArchiveModal();
 
            await liff.sendMessages([{
@@ -1342,9 +1589,15 @@
            }]).catch(e => console.warn("LIFF推播失敗", e));
            
            setTimeout(() => liff.closeWindow(), 1000);
-        } else throw new Error();
+        } else {
+           if (!handleTokenExpiredIfNeeded(result)) {
+              showToast(result.message || "結團失敗", "error");
+           }
+           closeArchiveModal();
+           btn.innerText = "確定結團"; btn.disabled = false;
+        }
       } catch(e) { 
-        showToast("結團失敗", "error"); 
+        showToast(e.message || "結團失敗", "error"); 
         closeArchiveModal();
         btn.innerText = "確定結團"; btn.disabled = false;
       }
@@ -1406,6 +1659,11 @@
 
         applyServerDataToUI(result, false);
       } catch (err) { 
+        if (syncWaitInterval) {
+           clearInterval(syncWaitInterval);
+           syncWaitInterval = null;
+           isWaitingForSyncSubmit = false;
+        }
         statusLight.classList.replace('bg-yellow-400', 'bg-rose-500'); 
         statusLight.classList.remove('animate-pulse'); 
         throwFatalError("安全閘口中斷", err.message || "通訊失敗");
@@ -1415,13 +1673,13 @@
     function applyServerDataToUI(result, isWeakSeed) {
         const statusLight = document.getElementById('statusLight');
         const renderTripCard = (t, statusClass, statusText) => `
-          <div onclick="navigateToTrip('${t.id}')" class="bg-white p-4 rounded-2xl shadow-sm border border-gray-100 cursor-pointer hover:shadow-md active:scale-[0.98] transition-all relative group overflow-hidden">
+          <div onclick="navigateToTrip('${escapeHtml(t.id)}')" class="bg-white p-4 rounded-2xl shadow-sm border border-gray-100 cursor-pointer hover:shadow-md active:scale-[0.98] transition-all relative group overflow-hidden">
             <div class="absolute inset-0 bg-teal-50 opacity-0 group-active:opacity-100 transition-opacity"></div>
             <div class="relative z-10 flex justify-between items-start mb-1">
-              <span class="font-bold text-base text-gray-800 tracking-tight">${t.name}</span>
+              <span class="font-bold text-base text-gray-800 tracking-tight">${escapeHtml(t.name)}</span>
               <span class="text-[10px] ${statusClass} px-2 py-0.5 rounded font-bold shadow-sm">${statusText}</span>
             </div>
-            <div class="relative z-10 text-[10px] text-gray-400 mb-2 font-mono tracking-tight">${t.dateRange}</div>
+            <div class="relative z-10 text-[10px] text-gray-400 mb-2 font-mono tracking-tight">${escapeHtml(t.dateRange)}</div>
             <div class="relative z-10 flex space-x-3 text-[11px] font-bold text-gray-500 border-t border-gray-50 pt-2">
               <span class="flex items-center">👥 <span class="ml-1 font-mono">${t.memberCount}</span></span>
               <span class="flex items-center">📝 <span class="ml-1 font-mono">${t.expenseCount}</span></span>
@@ -1456,7 +1714,7 @@
               claimSelect.classList.remove('hidden');
               
               let opts = '';
-              result.manualAccounts.forEach(m => opts += `<option value="${m.id}" data-name="${m.name}">👉 認領：${m.name}</option>`);
+              result.manualAccounts.forEach(m => opts += `<option value="${escapeHtml(m.id)}" data-name="${escapeHtml(m.name)}">👉 認領：${escapeHtml(m.name)}</option>`);
               opts += `<option value="">➕ 自訂新帳號</option>`;
               claimSelect.innerHTML = opts;
               claimSelect.onchange = (e) => {
@@ -1542,18 +1800,18 @@
           CURRENT_RATE = RATE_MATRIX[localDefaultCurrency] || 1.0;
           const payerSel = document.getElementById('payerSelect');
           let prevSelectedPayer = payerSel.value;
-          payerSel.innerHTML = MEMBER_LIST.map(id => `<option value="${id}">${uuidToNameMap[id] || id}</option>`).join('');
+          payerSel.innerHTML = MEMBER_LIST.map(id => `<option value="${escapeHtml(id)}">${escapeHtml(uuidToNameMap[id] || id)}</option>`).join('');
           if(MEMBER_LIST.includes(prevSelectedPayer)) payerSel.value = prevSelectedPayer;
           else if (currentUserProfile && MEMBER_LIST.includes(currentUserProfile.userId)) { payerSel.value = currentUserProfile.userId; }
           
           const curSelect = document.getElementById('currencySelect');
-          curSelect.innerHTML = Array.from(localSupportedCurrencies).map(c => `<option value="${c}">${c}</option>`).join('');
+          curSelect.innerHTML = Array.from(localSupportedCurrencies).map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
           curSelect.value = localDefaultCurrency;
           document.getElementById('rateDisplay').innerText = `(1 : ${CURRENT_RATE} TWD)`;
           document.getElementById('tripNameDisplay').innerHTML =
-            `${IS_ARCHIVED ? '📦' : '✈️'} ${result.tripName}
+            `${IS_ARCHIVED ? '📦' : '✈️'} ${escapeHtml(result.tripName)}
              <span class="text-[11px] text-gray-400 font-normal ml-1">
-               ${result.startDate} ~ ${result.endDate}
+               ${escapeHtml(result.startDate)} ~ ${escapeHtml(result.endDate)}
              </span>`;
           document.getElementById('tabContainer').style.display = 'flex';
           initHistoryFilters(); 
@@ -1565,10 +1823,14 @@
              statusLight.classList.remove('animate-pulse');
           }
           
-          calculateLivePreview();
           if (currentTab === 'dashboard') {
+             calculateLivePreview();
              if (IS_ARCHIVED) switchTab('history');
              else switchTab('add');
+          } else {
+             applyActiveTabStyle(currentTab);
+             if (currentTab === 'add') calculateLivePreview();
+             else if (currentTab === 'history') renderHistory();
           }
         }
     }
@@ -1591,11 +1853,11 @@
            const rightText = 'NT$' + parts[1].trim();
            htmlOutput += `
              <div class="flex justify-between items-center">
-               <span class="text-gray-700 font-medium">${leftText}</span>
-               <span class="font-bold text-teal-600 font-mono tabular-nums tracking-tight">${rightText}</span>
+               <span class="text-gray-700 font-medium">${escapeHtml(leftText)}</span>
+               <span class="font-bold text-teal-600 font-mono tabular-nums tracking-tight">${escapeHtml(rightText)}</span>
              </div>`;
          } else {
-           htmlOutput += `<div class="text-center text-gray-500 font-medium py-2">${trimmed}</div>`;
+           htmlOutput += `<div class="text-center text-gray-500 font-medium py-2">${escapeHtml(trimmed)}</div>`;
          }
        });
        htmlOutput += '</div>';
@@ -1610,28 +1872,10 @@
     async function openSummaryModal() {
        hapticVibrate(50);
        document.getElementById('summaryModal').classList.remove('hidden');
+       renderSummaryContent();
 
        if (needRefreshHistory) {
-           document.getElementById('summaryContentDisplay').innerHTML = `<div class="text-center text-sm text-teal-600 py-10 animate-pulse font-bold flex flex-col items-center justify-center gap-3"><div class="w-6 h-6 border-2 border-teal-600 border-t-transparent rounded-full animate-spin"></div><div>結算同步中...</div></div>`;
-           try {
-               const payload = { action: "initWeb", tripId: currentTripId, groupId: currentGroupId, userId: currentUserProfile.userId };
-               const res = await fetch(GAS_WEB_APP_URL, { method: 'POST', body: JSON.stringify(payload) });
-               const result = await res.json();
-               if (result.status === "success") {
-                   ALL_EXPENSES = result.expenses || [];
-                   LIVE_SUMMARY = result.liveSummary || "";
-                   localStorage.setItem("nomad_cache_" + currentTripId, JSON.stringify(result));
-                   needRefreshHistory = false;
-                   initHistoryFilters();
-                   renderHistory();
-                   renderSummaryContent();
-               } else throw new Error();
-           } catch(e) {
-               showToast("同步失敗", "error");
-               renderSummaryContent();
-           }
-       } else {
-           renderSummaryContent();
+           refreshHistoryData(true);
        }
     }
     
