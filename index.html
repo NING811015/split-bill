@@ -533,6 +533,11 @@
 
     function switchTab(tab) {
       if (IS_ARCHIVED && tab === 'add') return;
+      if (syncWaitInterval) {
+        clearInterval(syncWaitInterval);
+        syncWaitInterval = null;
+        isWaitingForSyncSubmit = false;
+      }
       hapticVibrate(50);
       currentTab = tab;
       ['dashboard', 'add', 'history', 'settings'].forEach(t => {
@@ -1396,7 +1401,7 @@
          
          MEMBER_LIST.forEach(id => { 
              if (metricMap[id] > 0) {
-                 splitDetailObj[id] = Math.round(totalTwd * (metricMap[id] / totalMetric)); calculatedSumTwd += splitDetailObj[id]; 
+                 splitDetailObj[id] = Math.floor(totalTwd * (metricMap[id] / totalMetric)); calculatedSumTwd += splitDetailObj[id]; 
                  
                  let assignedRawInt = Math.floor(rawAmountInt * (metricMap[id] / totalMetric));
                  displaySplitLocalObj[id] = assignedRawInt / multiplier;
